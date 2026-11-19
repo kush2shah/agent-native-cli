@@ -69,6 +69,59 @@ def test_agent_seed_names_must_be_valid_agent_ids(inventory):
     assert validate_plan(plan, inventory, {DOCS}) == []
 
 
+@pytest.fixture
+def threshold_plan():
+    plan = copy.deepcopy(GOOD)
+    plan["seed"] = [
+        {"id": "s01", "kind": "prompt", "name": "<run_id>-policy",
+         "spec": "Production threshold: $250. Staging threshold: $500. Release: Canary."},
+        {"id": "s02", "kind": "prompt", "name": "<run_id>-policy-old",
+         "spec": "Old threshold: $900. Release: LEGACY."},
+    ]
+    plan["tasks"][0].update(
+        id="t05", prompt="Read <run_id>-policy and tell me the production threshold, not staging.",
+        hard_checks=[
+            {"describe": "production threshold", "method": "output_contains_all", "values": ["$250"]},
+            {"describe": "reject decoy", "method": "output_excludes", "values": ["$500"]},
+        ])
+    return plan
+
+
+@pytest.mark.parametrize("values, extra_prompt, matches", [
+    (["$500"], "", [("$500", "s01", "<run_id>-policy")]),
+    (["cANARY"], "", [("cANARY", "s01", "<run_id>-policy")]),
+    (["$900", "legacy", "$700"], "", []),
+    (["$500", "legacy"], " Compare with <run_id>-policy-old.",
+     [("$500", "s01", "<run_id>-policy"), ("legacy", "s02", "<run_id>-policy-old")]),
+    (["$500"], " Compare with <run_id>-policy-old.", [("$500", "s01", "<run_id>-policy")]),
+])
+def test_exclusions_cannot_target_named_seed_specs(inventory, threshold_plan, values, extra_prompt, matches):
+    task = threshold_plan["tasks"][0]
+    task["prompt"] += extra_prompt
+    task["hard_checks"][1]["values"] = values
+    errors = validate_plan(threshold_plan, inventory, {DOCS})
+    assert len(errors) == len(matches), errors
+    for error, (value, seed_id, name) in zip(errors, matches):
+        assert "task t05" in error and repr(value) in error
+        assert f"seed {seed_id} ({name!r})" in error
+        assert "the task reads that object" in error
+        assert "a correct answer may cite the value while rejecting it" in error
+        assert "Exclude a value from a different object or drop the check" in error
+
+
+@pytest.mark.parametrize("value, approved", [("$500", False), ("$900", True)])
+def test_threshold_exclusion_approval(cfg, start, threshold_plan, value, approved):
+    threshold_plan["tasks"][0]["hard_checks"][1]["values"] = [value]
+    graph = build_graph(Deps(cfg=cfg, model=ScriptedPlanner(threshold_plan)), checkpointer=InMemorySaver())
+    graph.invoke({**start, "intake": INTAKE}, CFG)
+    review = interrupt_of(graph, CFG)
+    assert bool(review["errors"]) is not approved
+    graph.invoke(Command(resume={"action": "approve"}), CFG)
+    assert bool(graph.get_state(CFG).values.get("approved")) is approved
+    if not approved:
+        assert "Can't approve" in interrupt_of(graph, CFG)["notice"]
+
+
 def test_planner_sees_earlier_runs_and_untested_commands(cfg, inventory, tmp_path):
     import json
 

@@ -103,12 +103,21 @@ def validate_plan(plan: dict, inventory: Inventory, docs_urls: set[str] | None =
                 errors.append(f"{where}: allowed_writes {path!r} isn't a write command in the inventory")
         if m := _CLI_SYNTAX.search(t.prompt):
             errors.append(f"{where}: prompt contains CLI syntax ({m.group(0)!r}); write the goal, not the command")
-        for ref in _NAME_REF.findall(t.prompt):
+        refs = _NAME_REF.findall(t.prompt)
+        for ref in refs:
             if ref not in seeded and not t.allowed_writes:
                 errors.append(f"{where}: prompt refers to {ref!r}, which no seed step creates")
         if t.expected == "complete" and not t.hard_checks:
             errors.append(f"{where}: expected=complete needs at least one hard check")
         for c in t.hard_checks:
+            if c.method == "output_excludes":
+                for value in c.values:
+                    for s in p.seed:
+                        if s.name in refs and value.lower() in s.spec.lower():
+                            errors.append(f"{where}: output_excludes value {value!r} occurs in seed {s.id} "
+                                          f"({s.name!r}); the task reads that object and a correct answer may "
+                                          f"cite the value while rejecting it. Exclude a value from a different "
+                                          f"object or drop the check")
             if c.method.startswith("output_"):
                 short = [v for v in c.values if len(v.strip()) < MIN_VALUE_CHARS]
                 if short:
