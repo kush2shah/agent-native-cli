@@ -119,6 +119,26 @@ class WorkerState(TypedDict):
     stop_reason: str
 
 
+def cached_messages(messages: list) -> list:
+    copied = [msg.model_copy(deep=True) for msg in messages]
+    targets = [msg for msg in copied if isinstance(msg, SystemMessage)]
+    if copied and copied[-1] not in targets:
+        targets.append(copied[-1])
+    for msg in targets:
+        content = msg.content
+        if isinstance(content, str):
+            content = [{"type": "text", "text": content}] if content.strip() else []
+        for i in range(len(content) - 1, -1, -1):
+            block = content[i]
+            if isinstance(block, str):
+                block = {"type": "text", "text": block}
+            if isinstance(block, dict) and block.get("type") == "text" and block.get("text", "").strip():
+                content[i] = {**block, "cache_control": {"type": "ephemeral"}}
+                msg.content = content
+                break
+    return copied
+
+
 def build_worker(env: WorkerEnv):
     tools = [RUN_CLI_TOOL] + ([mcp_tool(t) for t in env.docs.tools()] if env.docs else [])
     bound = env.model.bind_tools(tools)
@@ -128,7 +148,7 @@ def build_worker(env: WorkerEnv):
             return {"stop_reason": "cost_ceiling"}
         if state["turns"] >= env.max_turns:
             return {"stop_reason": "max_turns"}
-        msg = bound.invoke(state["messages"])
+        msg = bound.invoke(cached_messages(state["messages"]))
         usage = getattr(msg, "usage_metadata", None) or {}
         cost = env.meter.add(usage)
         env.usage["input_tokens"] += usage.get("input_tokens") or 0

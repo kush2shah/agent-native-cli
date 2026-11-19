@@ -1,11 +1,12 @@
 import json
 
 import pytest
+from langchain_core.messages import HumanMessage, SystemMessage, ToolMessage
 
-from tester.budget import CostMeter
+from tester.budget import CostMeter, cost_of
 from tester.docs_mcp import DocsMCP
 from tester.run_cli import CliRunner
-from tester.worker import MAX_TOOL_OUTPUT, WorkerEnv, asks_for_json, cap, run_worker, system_prompt
+from tester.worker import MAX_TOOL_OUTPUT, WorkerEnv, asks_for_json, build_worker, cap, run_worker, system_prompt
 from tests.fakes import FakeDocsServer, FakeModel, ai, tool_call, tool_outputs
 
 
@@ -61,6 +62,52 @@ def test_worker_runs_cli_and_answers(env_for, tmp_path):
     events = [json.loads(line)["event"] for line in (tmp_path / "t01.jsonl").read_text().splitlines()]
     assert events == ["start", "model", "tool", "model", "tool", "tool", "model", "end"]
     assert out["cost_usd"] == pytest.approx(3 * (100 * 2 + 10 * 10) / 1e6)
+    for messages in agent.seen:
+        assert messages[0].content == [{"type": "text", "text": "sys", "cache_control": {"type": "ephemeral"}}]
+        assert messages[-1].content[-1]["cache_control"] == {"type": "ephemeral"}
+    assert agent.seen[1][1].content == "What datasets do I have?"
+    assert isinstance(agent.seen[2][-2].content, str)
+
+
+@pytest.mark.parametrize("messages,expected", [
+    ([SystemMessage("sys"), HumanMessage("go")], (0, 0)),
+    ([SystemMessage(content=["sys", {"type": "text", "text": "rules", "extra": "kept"}]),
+      ToolMessage(content=[{"type": "text", "text": "output"},
+                           {"type": "image_url", "image_url": {"url": "https://example.com/image.png"}}],
+                  tool_call_id="call_1", name="run_cli")], (1, 0)),
+    ([SystemMessage(content=[]), HumanMessage(content=["go", {"type": "text", "text": ""}])], (None, 0)),
+    ([SystemMessage(""), HumanMessage(content=[])], (None, None)),
+    ([SystemMessage(""), HumanMessage(content=[{"type": "thinking", "thinking": "reason"}])], (None, None)),
+])
+def test_worker_caches_copies_without_changing_state(env_for, messages, expected):
+    original = [msg.model_copy(deep=True) for msg in messages]
+    agent = scripted("done")
+    graph = build_worker(env_for(FakeModel(agent)))
+    final = graph.invoke({"messages": messages, "turns": 0, "docs_calls": 0, "stop_reason": ""})
+
+    assert final["stop_reason"] == "answered" and final["turns"] == 1
+    assert final["messages"][-1].content == "done"
+    for source, before, stored, sent, index in zip(messages, original, final["messages"], agent.seen[0], expected):
+        assert source.content == before.content == stored.content
+        assert source.additional_kwargs == sent.additional_kwargs
+        assert source.type == sent.type
+        if isinstance(source, ToolMessage):
+            assert source.tool_call_id == sent.tool_call_id and source.name == sent.name
+        if index is None:
+            assert sent.content == before.content
+        else:
+            assert sent.content[index]["cache_control"] == {"type": "ephemeral"}
+            assert all("cache_control" not in block for i, block in enumerate(sent.content)
+                       if i != index and isinstance(block, dict))
+            if isinstance(before.content, list) and isinstance(before.content[index], dict):
+                assert sent.content[index] == {**before.content[index], "cache_control": {"type": "ephemeral"}}
+
+
+def test_cache_usage_pricing():
+    usage = {"input_tokens": 1000, "output_tokens": 10,
+             "input_token_details": {"cache_read": 600, "cache_creation": 300}}
+    assert cost_of("anthropic:claude-sonnet-5-5", usage) == pytest.approx(
+        (100 * 2 + 600 * 0.2 + 300 * 2.5 + 10 * 10) / 1e6)
 
 
 def test_docs_arm_gets_only_the_read_tools(env_for):

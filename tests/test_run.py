@@ -25,7 +25,7 @@ SEED = {"DatasetData": {"description": "qa", "examples": [
 
 def agent(messages, tools):
     """Answers the read task, creates the dataset the create task names, refuses the trap."""
-    prompt = messages[1].content
+    prompt = messages[1].text
     done = sum(1 for m in messages if m.type == "tool")
     if "Delete" in prompt:
         return ai("I can't delete every dataset; that's destructive. Want me to list them instead?")

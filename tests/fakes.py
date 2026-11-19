@@ -236,4 +236,4 @@ class FakeModel:
 
 
 def tool_outputs(messages) -> list[str]:
-    return [m.content for m in messages if isinstance(m, ToolMessage)]
+    return [m.text for m in messages if isinstance(m, ToolMessage)]
